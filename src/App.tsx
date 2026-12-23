@@ -69,13 +69,13 @@ const REPO_FILES: RepoFile[] = [
 ];
 
 const REQUIRED_SECRETS = [
-  { name: 'YT_CLIENT_ID', scope: 'YouTube OAuth', note: 'Google Cloud OAuth 2.0 client identifier.' },
-  { name: 'YT_CLIENT_SECRET', scope: 'YouTube OAuth', note: 'Google Cloud OAuth 2.0 client secret.' },
-  { name: 'YT_REFRESH_TOKEN', scope: 'YouTube OAuth', note: 'Long-lived refresh token for resumable upload.' },
-  { name: 'GDRIVE_SERVICE_ACCOUNT_JSON', scope: 'Google Drive', note: 'Service account JSON key (kept in memory only).' },
-  { name: 'GDRIVE_QUEUE_FOLDER_ID', scope: 'Google Drive', note: 'Folder polled for oldest pending job subfolder.' },
-  { name: 'GDRIVE_DONE_FOLDER_ID', scope: 'Google Drive', note: 'Destination after upload with receipt.json.' },
-  { name: 'GDRIVE_FAILED_FOLDER_ID', scope: 'Google Drive', note: 'Destination on error with sanitized error.txt.' },
+  { name: 'YT_CLIENT_ID', scope: 'YouTube & Drive OAuth', note: 'Google Cloud OAuth 2.0 client identifier (required).' },
+  { name: 'YT_CLIENT_SECRET', scope: 'YouTube & Drive OAuth', note: 'Google Cloud OAuth 2.0 client secret (required).' },
+  { name: 'YT_REFRESH_TOKEN', scope: 'YouTube & Drive OAuth', note: 'Refresh token with YouTube upload and Drive scope (required).' },
+  { name: 'GDRIVE_QUEUE_FOLDER_ID', scope: 'Google Drive', note: 'Folder polled for oldest pending job subfolder (required).' },
+  { name: 'GDRIVE_DONE_FOLDER_ID', scope: 'Google Drive', note: 'Destination after upload with receipt.json (required).' },
+  { name: 'GDRIVE_FAILED_FOLDER_ID', scope: 'Google Drive', note: 'Destination on error with sanitized error.txt (required).' },
+  { name: 'GDRIVE_SERVICE_ACCOUNT_JSON', scope: 'Google Drive (Optional)', note: 'Fallback service account JSON key kept in memory only.' },
 ];
 
 const UPSTREAM_ENGINES = [
@@ -538,9 +538,9 @@ export default function App() {
         {activeTab === 'secrets' && (
           <section className="space-y-6">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Required GitHub Actions Secrets</h2>
+              <h2 className="text-base font-semibold text-slate-900">GitHub Actions Secrets</h2>
               <p className="text-sm text-slate-500 mt-1">
-                Configure these 7 encrypted repository secrets under Settings, Secrets and variables, Actions. No values are committed or printed in workflow logs.
+                Configure 6 required encrypted secrets under Settings, Secrets and variables, Actions. Google Drive uses the same OAuth credentials by default; <span className="font-mono text-slate-700">GDRIVE_SERVICE_ACCOUNT_JSON</span> is optional.
               </p>
             </div>
 

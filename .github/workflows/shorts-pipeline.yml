@@ -79,10 +79,11 @@ jobs:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_QUEUE_FOLDER_ID: ${{ secrets.GDRIVE_QUEUE_FOLDER_ID }}
           GDRIVE_DONE_FOLDER_ID: ${{ secrets.GDRIVE_DONE_FOLDER_ID }}
           GDRIVE_FAILED_FOLDER_ID: ${{ secrets.GDRIVE_FAILED_FOLDER_ID }}
+          # Optional fallback if OAuth refresh token does not include Drive scope
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           PIPELINE_WORKERS: ${{ github.event.inputs.workers || '4' }}
         run: |
           python3 scripts/pipeline.py --workers "${PIPELINE_WORKERS}"

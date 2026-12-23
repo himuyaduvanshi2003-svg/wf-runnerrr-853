@@ -46,11 +46,14 @@ REQUIRED_ENV_VARS = (
     "YT_CLIENT_ID",
     "YT_CLIENT_SECRET",
     "YT_REFRESH_TOKEN",
-    "GDRIVE_SERVICE_ACCOUNT_JSON",
     "GDRIVE_QUEUE_FOLDER_ID",
     "GDRIVE_DONE_FOLDER_ID",
     "GDRIVE_FAILED_FOLDER_ID",
 )
+OPTIONAL_ENV_VARS = (
+    "GDRIVE_SERVICE_ACCOUNT_JSON",
+)
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 
 DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -108,7 +111,7 @@ def log_status(message: str) -> None:
 
 def _collect_redaction_literals() -> list[str]:
     literals: list[str] = []
-    for var in REQUIRED_ENV_VARS:
+    for var in (*REQUIRED_ENV_VARS, *OPTIONAL_ENV_VARS):
         val = os.environ.get(var, "")
         if val and len(val) >= 6:
             literals.append(val)
@@ -216,15 +219,49 @@ def _ensure_within(candidate: Path, base: Path, code: str = "path_traversal_bloc
 # ---------------------------------------------------------------------------
 
 def build_drive_service() -> Any:
+    from google.auth.transport.requests import Request
     from google.oauth2 import service_account
+    from google.oauth2.credentials import Credentials as OAuthCredentials
     from googleapiclient.discovery import build
 
-    sa_info = _parse_service_account_json(_require_env("GDRIVE_SERVICE_ACCOUNT_JSON"))
-    creds = service_account.Credentials.from_service_account_info(
-        sa_info,
-        scopes=["https://www.googleapis.com/auth/drive"],
+    client_id = os.environ.get("YT_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("YT_CLIENT_SECRET", "").strip()
+    refresh_token = os.environ.get("YT_REFRESH_TOKEN", "").strip()
+    raw_sa = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "").strip()
+
+    if client_id and client_secret and refresh_token:
+        try:
+            oauth_creds = OAuthCredentials(
+                token=None,
+                refresh_token=refresh_token,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=[DRIVE_SCOPE],
+            )
+            oauth_creds.refresh(Request())
+            log_status("drive_auth_oauth")
+            return build("drive", "v3", credentials=oauth_creds, cache_discovery=False)
+        except Exception as exc:
+            if not raw_sa:
+                raise PipelineError(
+                    "drive_oauth_failed",
+                    "OAuth authentication for Google Drive failed.",
+                ) from exc
+
+    if raw_sa:
+        sa_info = _parse_service_account_json(raw_sa)
+        sa_creds = service_account.Credentials.from_service_account_info(
+            sa_info,
+            scopes=[DRIVE_SCOPE],
+        )
+        log_status("drive_auth_service_account")
+        return build("drive", "v3", credentials=sa_creds, cache_discovery=False)
+
+    raise PipelineError(
+        "missing_drive_credentials",
+        "Provide OAuth credentials (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN) or optional GDRIVE_SERVICE_ACCOUNT_JSON.",
     )
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
 def find_oldest_pending_job(drive: Any, queue_folder_id: str) -> dict[str, str] | None:
@@ -1226,7 +1263,17 @@ def _reset_work_dir() -> None:
 
 def _validate_only(workers: int) -> int:
     missing = [name for name in REQUIRED_ENV_VARS if not os.environ.get(name, "").strip()]
-    print(json.dumps({"workers": workers, "missing_env_count": len(missing), "ffmpeg_present": bool(shutil.which("ffmpeg"))}))
+    sa_configured = bool(os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "").strip())
+    print(
+        json.dumps(
+            {
+                "workers": workers,
+                "missing_env_count": len(missing),
+                "optional_service_account_present": sa_configured,
+                "ffmpeg_present": bool(shutil.which("ffmpeg")),
+            }
+        )
+    )
     return 0
 
 

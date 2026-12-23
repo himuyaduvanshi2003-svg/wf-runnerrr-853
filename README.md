@@ -4,17 +4,20 @@ Automated Google Drive to YouTube Shorts (`1080x1920`, `30fps`, H.264/AAC, `-14 
 
 ## GitHub Actions Secrets
 
-Add these 7 encrypted secrets under **Settings -> Secrets and variables -> Actions**:
+Add these 6 required encrypted secrets under **Settings -> Secrets and variables -> Actions**:
 
 1. `YT_CLIENT_ID`
 2. `YT_CLIENT_SECRET`
 3. `YT_REFRESH_TOKEN`
-4. `GDRIVE_SERVICE_ACCOUNT_JSON`
-5. `GDRIVE_QUEUE_FOLDER_ID`
-6. `GDRIVE_DONE_FOLDER_ID`
-7. `GDRIVE_FAILED_FOLDER_ID`
+4. `GDRIVE_QUEUE_FOLDER_ID`
+5. `GDRIVE_DONE_FOLDER_ID`
+6. `GDRIVE_FAILED_FOLDER_ID`
 
-Share the Queue, Done, and Failed Drive folders with the service account email with Editor access.
+By default, Google Drive API v3 uses the same OAuth credentials (`YT_CLIENT_ID`, `YT_CLIENT_SECRET`, `YT_REFRESH_TOKEN` with the `https://www.googleapis.com/auth/drive` scope).
+
+Optional fallback secret:
+
+7. `GDRIVE_SERVICE_ACCOUNT_JSON` (only needed if you prefer service-account auth or your OAuth refresh token lacks Drive scope; if used, share the Queue, Done, and Failed Drive folders with the service account email with Editor access).
 
 ## Job `metadata.json` Schema
 
