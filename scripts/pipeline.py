@@ -14,6 +14,7 @@ import argparse
 import base64
 import datetime as dt
 import functools
+import hashlib
 import http.server
 import io
 import json
@@ -97,6 +98,9 @@ class PipelineError(Exception):
         super().__init__(detail or code)
         self.code = code
         self.detail = detail or code
+
+    def __reduce__(self) -> tuple[type["PipelineError"], tuple[str, str]]:
+        return (type(self), (self.code, self.detail))
 
 
 def log_status(message: str) -> None:
@@ -699,19 +703,25 @@ _VIRTUAL_CLOCK_SCRIPT = r"""
     __rafQueue.delete(id);
   };
 
-  window.__pipelineAdvanceTo = async (tSec, frameIndex, fps) => {
+  window.__detectSeekHook = () => {
+    const candidates = ["__seek", "seek", "__setTime", "renderFrame", "__render"];
+    for (const name of candidates) {
+      if (typeof window[name] === "function") {
+        return name;
+      }
+    }
+    return null;
+  };
+
+  window.__pipelineAdvanceTo = async (tSec) => {
     __virtualTimeMs = Math.max(0, tSec * 1000);
 
-    // Call explicit deterministic engine seek hooks if provided
-    if (typeof window.__seekTo === "function") {
-      await window.__seekTo(tSec, frameIndex, fps);
-    } else if (typeof window.seekTo === "function") {
-      await window.seekTo(tSec, frameIndex, fps);
-    } else if (typeof window.renderFrame === "function") {
-      await window.renderFrame(frameIndex, tSec);
-    } else if (typeof window.__setTime === "function") {
-      await window.__setTime(tSec);
+    const hookName = window.__detectSeekHook();
+    if (!hookName) {
+      throw new Error("missing_seek_hook");
     }
+
+    await window[hookName](tSec);
 
     // Deterministically step CSS / Web Animations API timelines
     if (typeof document.getAnimations === "function") {
@@ -827,13 +837,20 @@ def _render_worker_shard(args: dict[str, Any]) -> str:
                     pass
                 page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
 
+                seek_hook = page.evaluate("() => window.__detectSeekHook()")
+                if not seek_hook:
+                    raise PipelineError(
+                        "missing_seek_hook",
+                        "comp.html must expose window.__seek(t), window.seek(t), window.__setTime(t), window.renderFrame(t), or window.__render(t).",
+                    )
+
                 for frame_idx in range(start_frame, end_frame):
                     base_t = frame_idx / fps
 
                     if subframes <= 1 or shutter_sec <= 0.0:
                         page.evaluate(
-                            "async ([t, f, fps]) => window.__pipelineAdvanceTo(t, f, fps)",
-                            [base_t, frame_idx, fps],
+                            "async (t) => window.__pipelineAdvanceTo(t)",
+                            base_t,
                         )
                         png_bytes = page.screenshot(type="png", animations="allow", timeout=30000)
                     else:
@@ -842,8 +859,8 @@ def _render_worker_shard(args: dict[str, Any]) -> str:
                             offset = ((sub_idx + 0.5) / subframes - 0.5) * shutter_sec
                             sub_t = min(max(0.0, base_t + offset), duration)
                             page.evaluate(
-                                "async ([t, f, fps]) => window.__pipelineAdvanceTo(t, f, fps)",
-                                [sub_t, frame_idx, fps],
+                                "async (t) => window.__pipelineAdvanceTo(t)",
+                                sub_t,
                             )
                             raw_sub = page.screenshot(type="png", animations="allow", timeout=30000)
                             arr = np.asarray(Image.open(io.BytesIO(raw_sub)).convert("RGB"), dtype=np.float32)
@@ -1134,6 +1151,96 @@ def run_qa_gate(video_path: Path, expected_width: int, expected_height: int, exp
     }
 
 
+def _extract_frame_rgb24(video_path: Path, timestamp_sec: float) -> bytes:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-ss",
+        f"{max(0.0, timestamp_sec):.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=270:480",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, shell=False, check=False, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError("qa_motion_extract_timeout", "Motion QA frame extraction timed out.") from exc
+
+    if proc.returncode != 0 or not proc.stdout:
+        raise PipelineError("qa_motion_extract_failed", "Unable to extract frame for motion QA check.")
+    return proc.stdout
+
+
+def _mean_abs_pixel_diff(frame_a: bytes, frame_b: bytes) -> float:
+    n = min(len(frame_a), len(frame_b))
+    if n == 0:
+        return 0.0
+    try:
+        import numpy as np
+
+        arr_a = np.frombuffer(frame_a[:n], dtype=np.uint8).astype(np.int16)
+        arr_b = np.frombuffer(frame_b[:n], dtype=np.uint8).astype(np.int16)
+        return float(np.mean(np.abs(arr_a - arr_b)))
+    except ImportError:
+        step = max(1, n // 20000)
+        total = 0
+        count = 0
+        for idx in range(0, n, step):
+            total += abs(frame_a[idx] - frame_b[idx])
+            count += 1
+        return total / float(count) if count else 0.0
+
+
+def run_motion_qa_gate(video_path: Path, duration: float, min_mean_abs_diff: float = 0.5) -> dict[str, Any]:
+    """Fail with error:static_video_detected if sampled frames are frozen."""
+    if duration >= 12.2:
+        raw_points = [0.5, 5.0, 12.0]
+    else:
+        max_t = max(0.0, duration - 0.1)
+        raw_points = [
+            min(0.5, max_t * 0.1),
+            min(5.0, max_t * 0.5),
+            min(12.0, max_t),
+        ]
+
+    sample_times: list[float] = []
+    for pt in raw_points:
+        clamped = round(max(0.0, min(pt, max(0.0, duration - 0.05))), 3)
+        if not any(abs(clamped - existing) < 0.05 for existing in sample_times):
+            sample_times.append(clamped)
+
+    if len(sample_times) < 2:
+        raise PipelineError("qa_motion_extract_failed", "Video too short to compare distinct timestamps.")
+
+    frames = [_extract_frame_rgb24(video_path, ts) for ts in sample_times]
+    hashes = [hashlib.sha256(buf).hexdigest() for buf in frames]
+
+    max_diff = 0.0
+    for i in range(len(frames)):
+        for j in range(i + 1, len(frames)):
+            diff = _mean_abs_pixel_diff(frames[i], frames[j])
+            if diff > max_diff:
+                max_diff = diff
+
+    if len(set(hashes)) == 1 or max_diff < min_mean_abs_diff:
+        raise PipelineError(
+            "static_video_detected",
+            "Rendered video appears frozen across sampled motion QA timestamps.",
+        )
+
+    return {"motion_qa": "passed"}
+
+
 # ---------------------------------------------------------------------------
 # YouTube Data API v3 Resumable Upload
 # ---------------------------------------------------------------------------
@@ -1341,6 +1448,9 @@ def main() -> int:
         )
         log_status("qa_passed")
 
+        motion_summary = run_motion_qa_gate(OUTPUT_VIDEO, qa_summary["duration_seconds"])
+        log_status("motion_qa_passed")
+
         access_token = refresh_youtube_access_token()
         video_id = upload_to_youtube(OUTPUT_VIDEO, meta, access_token)
         log_status("upload_complete")
@@ -1351,6 +1461,7 @@ def main() -> int:
             "uploaded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "privacy_status": meta["privacyStatus"],
             **qa_summary,
+            **motion_summary,
         }
         move_job_folder(drive, job_id, queue_folder_id, done_folder_id)
         upload_text_artifact(
