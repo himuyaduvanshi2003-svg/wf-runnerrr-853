@@ -1,0 +1,94 @@
+name: Shorts Pipeline
+
+on:
+  schedule:
+    # Runs every 6 hours (adjust UTC cron expression as needed)
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel Chromium render workers (1-8)"
+        required: false
+        default: "4"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shorts-pipeline
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  render-and-upload:
+    name: Render & Upload Short
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install system and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg git curl ca-certificates
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m playwright install-deps chromium
+
+      - name: Cache upstream engines
+        uses: actions/cache@v4
+        with:
+          path: .engines
+          key: engines-${{ runner.os }}-${{ hashFiles('scripts/setup_engines.sh') }}
+          restore-keys: |
+            engines-${{ runner.os }}-
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
+      - name: Set up rendering engines and Chromium
+        run: |
+          chmod +x scripts/setup_engines.sh
+          bash scripts/setup_engines.sh
+
+      - name: Run Shorts pipeline
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_QUEUE_FOLDER_ID: ${{ secrets.GDRIVE_QUEUE_FOLDER_ID }}
+          GDRIVE_DONE_FOLDER_ID: ${{ secrets.GDRIVE_DONE_FOLDER_ID }}
+          GDRIVE_FAILED_FOLDER_ID: ${{ secrets.GDRIVE_FAILED_FOLDER_ID }}
+          PIPELINE_WORKERS: ${{ github.event.inputs.workers || '4' }}
+        run: |
+          python3 scripts/pipeline.py --workers "${PIPELINE_WORKERS}"
+
+      - name: Clean up temporary workspace files
+        if: always()
+        run: |
+          rm -rf work
+          echo "cleanup_complete"

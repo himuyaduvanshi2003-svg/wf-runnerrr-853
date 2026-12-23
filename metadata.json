@@ -1,0 +1,6 @@
+{
+  "name": "Shorts Pipeline",
+  "description": "Hands-free Google Drive to YouTube Shorts rendering and upload automation repository console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

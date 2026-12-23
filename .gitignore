@@ -1,0 +1,37 @@
+# Pipeline runtime & engines
+work/
+.engines/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Media outputs & temporary assets
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.wav
+*.mp3
+*.aac
+*.flac
+
+# Local credentials & tokens
+.env
+.env*
+!.env.example
+*token*.json
+*secret*.json
+*credentials*.json
+*service_account*.json
+*service-account*.json
+client_secret*.json
+client_secrets.json
+receipt.json
+
+# Web & editor build outputs
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
