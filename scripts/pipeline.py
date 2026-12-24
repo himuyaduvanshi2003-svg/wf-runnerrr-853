@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ProcessPoolExecutor
 import datetime as dt
 import functools
 import hashlib
@@ -37,6 +38,7 @@ from typing import Any
 
 WORK_DIR = Path("work").resolve()
 JOB_DIR = WORK_DIR / "job"
+FRAMES_DIR = WORK_DIR / "frames"
 SEGMENTS_DIR = WORK_DIR / "segments"
 OUTPUT_VIDEO = WORK_DIR / "final_short.mp4"
 RAW_VIDEO = WORK_DIR / "video_only.mp4"
@@ -741,9 +743,6 @@ _VIRTUAL_CLOCK_SCRIPT = r"""
         cb(__virtualTimeMs);
       } catch (_) {}
     }
-
-    // Let the compositor settle on the real browser frame
-    await new Promise((resolve) => origRaf(() => origRaf(resolve)));
   };
 
   window.__restoreClock = () => {
@@ -756,9 +755,7 @@ _VIRTUAL_CLOCK_SCRIPT = r"""
 """
 
 
-def _render_worker_shard(args: dict[str, Any]) -> str:
-    import numpy as np
-    from PIL import Image
+def _render_worker_shard(args: dict[str, Any]) -> int:
     from playwright.sync_api import sync_playwright
 
     start_frame: int = args["start_frame"]
@@ -770,135 +767,79 @@ def _render_worker_shard(args: dict[str, Any]) -> str:
     subframes: int = args["subframes"]
     shutter_angle: float = args["shutter_angle"]
     page_url: str = args["page_url"]
-    shard_path = Path(args["shard_path"])
-
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "-r",
-        f"{fps:.6f}",
-        "-i",
-        "-",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-qp",
-        "0",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        str(shard_path),
-    ]
+    frames_dir = Path(args["frames_dir"])
 
     shutter_sec = (shutter_angle / 360.0) / fps if (subframes > 1 and shutter_angle > 0.0) else 0.0
+    use_motion_blur = subframes > 1 and shutter_sec > 0.0
 
-    encoder = subprocess.Popen(
-        ffmpeg_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        shell=False,
-    )
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--use-gl=angle",
-                    "--use-angle=swiftshader",
-                    "--enable-unsafe-swiftshader",
-                    "--ignore-gpu-blocklist",
-                    "--disable-gpu-sandbox",
-                    "--autoplay-policy=no-user-gesture-required",
-                ],
-            )
-            try:
-                context = browser.new_context(
-                    viewport={"width": width, "height": height},
-                    device_scale_factor=1,
-                )
-                page = context.new_page()
-                page.add_init_script(_VIRTUAL_CLOCK_SCRIPT)
-                page.goto(page_url, wait_until="load", timeout=60000)
-                try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except Exception:
-                    pass
-                page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
-
-                seek_hook = page.evaluate("() => window.__detectSeekHook()")
-                if not seek_hook:
-                    raise PipelineError(
-                        "missing_seek_hook",
-                        "comp.html must expose window.__seek(t), window.seek(t), window.__setTime(t), window.renderFrame(t), or window.__render(t).",
-                    )
-
-                for frame_idx in range(start_frame, end_frame):
-                    base_t = frame_idx / fps
-
-                    if subframes <= 1 or shutter_sec <= 0.0:
-                        page.evaluate(
-                            "async (t) => window.__pipelineAdvanceTo(t)",
-                            base_t,
-                        )
-                        png_bytes = page.screenshot(type="png", animations="allow", timeout=30000)
-                    else:
-                        acc: Any = None
-                        for sub_idx in range(subframes):
-                            offset = ((sub_idx + 0.5) / subframes - 0.5) * shutter_sec
-                            sub_t = min(max(0.0, base_t + offset), duration)
-                            page.evaluate(
-                                "async (t) => window.__pipelineAdvanceTo(t)",
-                                sub_t,
-                            )
-                            raw_sub = page.screenshot(type="png", animations="allow", timeout=30000)
-                            arr = np.asarray(Image.open(io.BytesIO(raw_sub)).convert("RGB"), dtype=np.float32)
-                            acc = arr if acc is None else (acc + arr)
-                        blended = np.clip(acc / float(subframes), 0.0, 255.0).astype(np.uint8)
-                        buf = io.BytesIO()
-                        Image.fromarray(blended, mode="RGB").save(buf, format="PNG")
-                        png_bytes = buf.getvalue()
-
-                    assert encoder.stdin is not None
-                    encoder.stdin.write(png_bytes)
-            finally:
-                browser.close()
-
-        assert encoder.stdin is not None
-        encoder.stdin.close()
-        stderr_out = encoder.stderr.read().decode("utf-8", errors="replace") if encoder.stderr else ""
-        ret = encoder.wait(timeout=300)
-        if ret != 0:
-            raise PipelineError("shard_encode_failed", sanitize_text(stderr_out))
-    except Exception:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-background-timer-throttling",
+            ],
+        )
         try:
-            if encoder.stdin and not encoder.stdin.closed:
-                encoder.stdin.close()
-            encoder.kill()
-        except Exception:
-            pass
-        raise
+            context = browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=1,
+            )
+            page = context.new_page()
+            page.add_init_script(_VIRTUAL_CLOCK_SCRIPT)
+            page.goto(page_url, wait_until="load", timeout=60000)
+            page.wait_for_timeout(300)
 
-    return str(shard_path)
+            seek_hook = page.evaluate("() => window.__detectSeekHook()")
+            if not seek_hook:
+                raise PipelineError(
+                    "missing_seek_hook",
+                    "comp.html must expose window.__seek(t), window.seek(t), window.__setTime(t), window.renderFrame(t), or window.__render(t).",
+                )
+
+            use_direct_seek = seek_hook == "__seek"
+
+            if use_motion_blur:
+                import numpy as np
+                from PIL import Image
+
+            for frame_idx in range(start_frame, end_frame):
+                base_t = frame_idx / fps
+                frame_path = frames_dir / f"frame_{frame_idx:05d}.jpg"
+
+                if not use_motion_blur:
+                    if use_direct_seek:
+                        page.evaluate(f"window.__seek({base_t:.8f})")
+                    else:
+                        page.evaluate("async (t) => window.__pipelineAdvanceTo(t)", base_t)
+                    page.screenshot(path=str(frame_path), type="jpeg", quality=92)
+                else:
+                    acc: Any = None
+                    for sub_idx in range(subframes):
+                        offset = ((sub_idx + 0.5) / subframes - 0.5) * shutter_sec
+                        sub_t = min(max(0.0, base_t + offset), duration)
+                        if use_direct_seek:
+                            page.evaluate(f"window.__seek({sub_t:.8f})")
+                        else:
+                            page.evaluate("async (t) => window.__pipelineAdvanceTo(t)", sub_t)
+                        raw_sub = page.screenshot(type="jpeg", quality=92)
+                        arr = np.asarray(Image.open(io.BytesIO(raw_sub)).convert("RGB"), dtype=np.float32)
+                        acc = arr if acc is None else (acc + arr)
+                    blended = np.clip(acc / float(subframes), 0.0, 255.0).astype(np.uint8)
+                    Image.fromarray(blended, mode="RGB").save(frame_path, format="JPEG", quality=92)
+        finally:
+            browser.close()
+
+    return end_frame - start_frame
 
 
-def render_comp_html_parallel(
+def render_comp_html_frames(
     job_dir: Path,
     meta: dict[str, Any],
-    output_path: Path,
+    frames_dir: Path,
     workers: int,
-) -> None:
+) -> int:
     comp_html = _ensure_within(job_dir / "comp.html", job_dir)
     if not comp_html.is_file():
         raise PipelineError("missing_comp_html", "Expected comp.html in job folder.")
@@ -908,8 +849,9 @@ def render_comp_html_parallel(
     total_frames = max(1, int(math.ceil(duration * fps)))
     worker_count = max(1, min(workers, total_frames, 8))
 
-    SEGMENTS_DIR.mkdir(parents=True, exist_ok=True)
-    concat_file = SEGMENTS_DIR / "concat.txt"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir, ignore_errors=True)
+    frames_dir.mkdir(parents=True, exist_ok=True)
 
     with _LocalJobServer(job_dir) as server:
         page_url = f"http://127.0.0.1:{server.port}/comp.html"
@@ -922,7 +864,6 @@ def render_comp_html_parallel(
             count = base_chunk + (1 if idx < remainder else 0)
             if count <= 0:
                 continue
-            shard_path = SEGMENTS_DIR / f"shard_{idx:02d}.mkv"
             tasks.append(
                 {
                     "start_frame": cursor,
@@ -934,45 +875,95 @@ def render_comp_html_parallel(
                     "subframes": meta["subframes"],
                     "shutter_angle": meta["shutterAngle"],
                     "page_url": page_url,
-                    "shard_path": str(shard_path),
+                    "frames_dir": str(frames_dir),
                 }
             )
             cursor += count
 
         if len(tasks) == 1:
-            shard_paths = [_render_worker_shard(tasks[0])]
+            _render_worker_shard(tasks[0])
         else:
-            ctx = mp.get_context("spawn")
-            with ctx.Pool(processes=len(tasks)) as pool:
-                shard_paths = pool.map(_render_worker_shard, tasks)
+            with ProcessPoolExecutor(
+                max_workers=len(tasks),
+                mp_context=mp.get_context("spawn"),
+            ) as executor:
+                list(executor.map(_render_worker_shard, tasks))
 
-    lines = [f"file '{Path(p).name}'\n" for p in shard_paths]
-    concat_file.write_text("".join(lines), encoding="utf-8")
+    return total_frames
 
-    # Encode single continuous H.264 stream with exact target quality & faststart
+
+def mux_frames_with_audio(frames_dir: Path, audio_in: Path, output_path: Path, fps: float) -> None:
     proc = _run_cmd(
         [
             "ffmpeg",
             "-y",
             "-v",
             "error",
-            "-f",
-            "concat",
-            "-safe",
+            "-framerate",
+            f"{fps:.6f}",
+            "-start_number",
             "0",
             "-i",
-            str(concat_file),
+            str(frames_dir / "frame_%05d.jpg"),
+            "-i",
+            str(audio_in),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "faster",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-shortest",
+            str(output_path),
+        ],
+        timeout=FFMPEG_TIMEOUT_SEC,
+    )
+    if proc.returncode != 0:
+        raise PipelineError("video_encode_failed", sanitize_text(proc.stderr))
+
+
+def render_comp_html_parallel(
+    job_dir: Path,
+    meta: dict[str, Any],
+    output_path: Path,
+    workers: int,
+) -> None:
+    fps = float(meta["fps"])
+    duration = float(meta["duration"])
+    render_comp_html_frames(job_dir, meta, FRAMES_DIR, workers=workers)
+    proc = _run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-framerate",
+            f"{fps:.6f}",
+            "-start_number",
+            "0",
+            "-i",
+            str(FRAMES_DIR / "frame_%05d.jpg"),
             "-an",
             "-c:v",
             "libx264",
-            "-pix_fmt",
-            "yuv420p",
+            "-preset",
+            "faster",
             "-crf",
             "18",
-            "-preset",
-            "medium",
-            "-r",
-            f"{fps:.6f}",
+            "-pix_fmt",
+            "yuv420p",
             "-t",
             f"{duration:.6f}",
             "-movflags",
@@ -1431,13 +1422,18 @@ def main() -> int:
 
         target_duration = float(meta["duration"])
         used_custom_engine = try_run_whitelisted_render_cmd(JOB_DIR, meta, RAW_VIDEO)
-        if not used_custom_engine:
-            render_comp_html_parallel(JOB_DIR, meta, RAW_VIDEO, workers=workers)
-        log_status("render_complete")
-
-        normalize_audio_lufs(master_audio, NORMALIZED_AUDIO, target_duration)
-        mux_video_and_audio(RAW_VIDEO, NORMALIZED_AUDIO, OUTPUT_VIDEO, target_duration)
-        log_status("audio_mux_complete")
+        if used_custom_engine:
+            log_status("render_complete")
+            normalize_audio_lufs(master_audio, NORMALIZED_AUDIO, target_duration)
+            mux_video_and_audio(RAW_VIDEO, NORMALIZED_AUDIO, OUTPUT_VIDEO, target_duration)
+            log_status("audio_mux_complete")
+        else:
+            render_comp_html_frames(JOB_DIR, meta, FRAMES_DIR, workers=workers)
+            log_status("render_complete")
+            normalize_audio_lufs(master_audio, NORMALIZED_AUDIO, target_duration)
+            mux_frames_with_audio(FRAMES_DIR, NORMALIZED_AUDIO, OUTPUT_VIDEO, float(meta["fps"]))
+            shutil.rmtree(FRAMES_DIR, ignore_errors=True)
+            log_status("audio_mux_complete")
 
         qa_summary = run_qa_gate(
             OUTPUT_VIDEO,
