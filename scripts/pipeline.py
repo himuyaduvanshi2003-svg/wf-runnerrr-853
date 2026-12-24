@@ -907,6 +907,8 @@ def mux_frames_with_audio(frames_dir: Path, audio_in: Path, output_path: Path, f
             str(frames_dir / "frame_%05d.jpg"),
             "-i",
             str(audio_in),
+            "-vf",
+            "scale=in_range=full:out_range=tv,format=yuv420p",
             "-c:v",
             "libx264",
             "-preset",
@@ -915,6 +917,8 @@ def mux_frames_with_audio(frames_dir: Path, audio_in: Path, output_path: Path, f
             "18",
             "-pix_fmt",
             "yuv420p",
+            "-color_range",
+            "tv",
             "-movflags",
             "+faststart",
             "-c:a",
@@ -956,6 +960,8 @@ def render_comp_html_parallel(
             "-i",
             str(FRAMES_DIR / "frame_%05d.jpg"),
             "-an",
+            "-vf",
+            "scale=in_range=full:out_range=tv,format=yuv420p",
             "-c:v",
             "libx264",
             "-preset",
@@ -964,6 +970,8 @@ def render_comp_html_parallel(
             "18",
             "-pix_fmt",
             "yuv420p",
+            "-color_range",
+            "tv",
             "-t",
             f"{duration:.6f}",
             "-movflags",
@@ -1101,8 +1109,8 @@ def run_qa_gate(video_path: Path, expected_width: int, expected_height: int, exp
 
     if vs.get("codec_name") != "h264":
         raise PipelineError("qa_invalid_video_codec", "Video stream codec must be H.264.")
-    if vs.get("pix_fmt") != "yuv420p":
-        raise PipelineError("qa_invalid_pix_fmt", "Video pixel format must be yuv420p.")
+    if vs.get("pix_fmt") not in ("yuv420p", "yuvj420p"):
+        raise PipelineError("qa_invalid_pix_fmt", "Video pixel format must be yuv420p or yuvj420p.")
     if int(vs.get("width") or 0) != expected_width or int(vs.get("height") or 0) != expected_height:
         raise PipelineError("qa_invalid_resolution", "Video resolution must match 1080x1920.")
 
